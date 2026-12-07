@@ -1,235 +1,437 @@
-"""
-Study AI Assistant
-Upload PDFs and pictures -> summarize them -> ask any question (cyber security + all study material).
 
-Run:  streamlit run app.py
-"""
-
-import base64
-import io
 import os
+from io import BytesIO
+from typing import List, Tuple
 
-import anthropic
 import streamlit as st
+from dotenv import load_dotenv
+from google import genai
+from google.genai import types
 from PIL import Image
+from pypdf import PdfReader
+import fitz
+import pytesseract
 
-# ----------------------------------------------------------------------------
-# Page setup
-# ----------------------------------------------------------------------------
-st.set_page_config(page_title="Study AI Assistant", page_icon="🎓", layout="wide")
+load_dotenv()
 
-SYSTEM_PROMPT = """You are a personal study tutor and assistant for a Computer Science student.
+st.set_page_config(
+    page_title="StudyMate AI",
+    page_icon="📚",
+    layout="wide",
+)
 
-- Answer every question clearly, completely and accurately. Do not cut answers short.
-- You are an expert in cyber security (networking, cryptography, web security, OWASP Top 10,
-  malware analysis concepts, digital forensics, penetration testing methodology, SOC/blue team,
-  risk management, security standards) and in all other CS subjects (programming, databases,
-  operating systems, AI/ML, software engineering, math, etc.).
-- When the user uploaded documents or images, base your answer on them first and mention the page
-  or section when you can. If the answer is not in the files, say so, then answer from your own knowledge.
-- For cyber security, teach concepts, how attacks work at a conceptual level, how to detect them,
-  and how to defend against them. Use lab / CTF / authorized-testing framing for hands-on steps.
-- Explain in simple English with examples. Use headings, bullet points, tables and code blocks
-  when they help. If the user writes in Urdu or Roman Urdu, you may answer in the same style.
+st.title("📚 StudyMate AI")
+st.caption(
+    "Upload PDFs and images, summarize your material, "
+    "and ask questions about your studies."
+)
+
+# Tesseract OCR configuration (optional)
+if os.getenv("TESSERACT_CMD"):
+    pytesseract.pytesseract.tesseract_cmd = os.getenv("TESSERACT_CMD")
+
+MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+MAX_CONTEXT_CHARS = 90000
+MAX_UPLOAD_MB = 20
+
+SYSTEM_INSTRUCTIONS = """
+You are StudyMate AI, a patient tutor and study assistant.
+
+Help with:
+- Computer Science
+- Programming
+- Python, JavaScript and SQL
+- Artificial Intelligence and Machine Learning
+- Mathematics
+- Networking
+- Cybersecurity
+- Research papers
+- University assignments and exam preparation
+
+Instructions:
+1. Use uploaded material as the primary source.
+2. Explain difficult concepts step by step.
+3. Use simple English.
+4. If the user writes in Roman Urdu, answer in Roman Urdu.
+5. Give practical examples.
+6. Create exam notes and practice questions when requested.
+7. Clearly distinguish uploaded material from general knowledge.
+8. Never invent information from uploaded files.
+
+Cybersecurity:
+Support lawful cybersecurity education, defensive security,
+authorized labs, vulnerability understanding and secure coding.
+Do not provide instructions enabling unauthorized access,
+credential theft, malware deployment or real-world harm.
+Offer safe alternatives when necessary.
 """
 
-SUMMARY_MODES = {
-    "📝 Short summary": "Give a short summary of the uploaded material (max 10 lines).",
-    "📚 Detailed notes": (
-        "Make detailed, well-structured study notes from the uploaded material: headings, key "
-        "concepts, definitions, examples, and a list of important terms at the end."
-    ),
-    "🔑 Key points": "List the key points and important definitions as bullet points.",
-    "❓ Exam questions": (
-        "Create 10 exam-style questions (mix of short answer and MCQ) from the uploaded material, "
-        "then give the answers at the end."
-    ),
-    "🛡️ Cyber security view": (
-        "Explain the uploaded material from a cyber security point of view: threats, "
-        "vulnerabilities, defenses, and real-world examples."
-    ),
-}
+
+def extract_pdf_text(pdf_bytes: bytes) -> Tuple[str, List[str]]:
+    """Extract text from PDF, with optional OCR for scanned pages."""
+
+    text_parts = []
+    notes = []
+
+    reader = PdfReader(BytesIO(pdf_bytes))
+
+    for page_number, page in enumerate(reader.pages, start=1):
+
+        page_text = page.extract_text() or ""
+
+        if len(page_text.strip()) < 30:
+
+            try:
+                pdf_doc = fitz.open(
+                    stream=pdf_bytes,
+                    filetype="pdf"
+                )
+
+                pix = pdf_doc[page_number - 1].get_pixmap(
+                    matrix=fitz.Matrix(1.5, 1.5)
+                )
+
+                image = Image.open(
+                    BytesIO(pix.tobytes("png"))
+                ).convert("RGB")
+
+                ocr_text = pytesseract.image_to_string(image)
+
+                if ocr_text.strip():
+                    page_text = ocr_text
+                else:
+                    notes.append(
+                        f"Page {page_number}: No readable text found."
+                    )
+
+            except Exception as exc:
+                notes.append(
+                    f"Page {page_number}: OCR unavailable: {exc}"
+                )
+
+        if page_text.strip():
+            text_parts.append(
+                f"\n[PDF PAGE {page_number}]\n{page_text}"
+            )
+
+    return "\n".join(text_parts), notes
 
 
-# ----------------------------------------------------------------------------
-# Helpers
-# ----------------------------------------------------------------------------
-def pdf_block(file) -> dict:
-    data = base64.standard_b64encode(file.getvalue()).decode()
-    return {
-        "type": "document",
-        "source": {"type": "base64", "media_type": "application/pdf", "data": data},
-        "title": file.name,
-    }
+def extract_image_text(image_bytes: bytes):
+
+    image = Image.open(
+        BytesIO(image_bytes)
+    ).convert("RGB")
+
+    try:
+        text = pytesseract.image_to_string(image)
+    except Exception:
+        text = ""
+
+    return text, image
 
 
-def image_block(file) -> dict:
-    """Resize + convert to JPEG so it always fits the API size limits."""
-    img = Image.open(file)
-    if img.mode in ("RGBA", "P", "LA"):
-        img = img.convert("RGBA")
-        bg = Image.new("RGB", img.size, (255, 255, 255))
-        bg.paste(img, mask=img.split()[-1])
-        img = bg
-    else:
-        img = img.convert("RGB")
-    img.thumbnail((1568, 1568))
-    buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=90)
-    data = base64.standard_b64encode(buf.getvalue()).decode()
-    return {
-        "type": "image",
-        "source": {"type": "base64", "media_type": "image/jpeg", "data": data},
-    }
+def build_client():
+
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+
+    if not api_key:
+        return None
+
+    return genai.Client(api_key=api_key)
 
 
-def build_file_blocks(files) -> list:
-    blocks = []
-    for f in files:
-        name = f.name.lower()
-        if name.endswith(".pdf"):
-            blocks.append({"type": "text", "text": f"[File: {f.name}]"})
-            blocks.append(pdf_block(f))
+def prepare_material(uploaded_files):
+
+    text_sections = []
+    image_parts = []
+    notes = []
+
+    for uploaded in uploaded_files:
+
+        data = uploaded.getvalue()
+
+        if len(data) > MAX_UPLOAD_MB * 1024 * 1024:
+            notes.append(
+                f"{uploaded.name}: File exceeds 20 MB."
+            )
+            continue
+
+        suffix = uploaded.name.lower().rsplit(".", 1)[-1]
+
+        if suffix == "pdf":
+
+            try:
+                pdf_text, pdf_notes = extract_pdf_text(data)
+
+                text_sections.append(
+                    f"\n===== FILE: {uploaded.name} =====\n"
+                    f"{pdf_text}"
+                )
+
+                notes.extend(pdf_notes)
+
+            except Exception as exc:
+                notes.append(
+                    f"{uploaded.name}: Could not read PDF: {exc}"
+                )
+
+        elif suffix in {"png", "jpg", "jpeg", "webp"}:
+
+            try:
+                ocr_text, image = extract_image_text(data)
+
+                image_parts.append(image)
+
+                if ocr_text.strip():
+
+                    text_sections.append(
+                        f"\n===== IMAGE: {uploaded.name} =====\n"
+                        f"{ocr_text}"
+                    )
+
+            except Exception as exc:
+                notes.append(
+                    f"{uploaded.name}: Could not read image: {exc}"
+                )
+
         else:
-            blocks.append({"type": "text", "text": f"[Image: {f.name}]"})
-            blocks.append(image_block(f))
-    if blocks:
-        # cache the files so follow-up questions are faster and cheaper
-        blocks[-1]["cache_control"] = {"type": "ephemeral"}
-    return blocks
+            notes.append(
+                f"{uploaded.name}: Unsupported file type."
+            )
 
-
-def build_api_messages(history, file_blocks) -> list:
-    """Attach the uploaded files to the first user message."""
-    msgs = []
-    for i, m in enumerate(history):
-        if i == 0 and m["role"] == "user" and file_blocks:
-            content = file_blocks + [{"type": "text", "text": m["content"]}]
-        else:
-            content = m["content"]
-        msgs.append({"role": m["role"], "content": content})
-    return msgs
-
-
-def chat_as_markdown(history) -> str:
-    out = ["# Study chat\n"]
-    for m in history:
-        who = "You" if m["role"] == "user" else "Assistant"
-        out.append(f"## {who}\n\n{m['content']}\n")
-    return "\n".join(out)
-
-
-# ----------------------------------------------------------------------------
-# Session state
-# ----------------------------------------------------------------------------
-if "messages" not in st.session_state:
-    st.session_state.messages = []
-if "pending" not in st.session_state:
-    st.session_state.pending = None
-
-# ----------------------------------------------------------------------------
-# Sidebar
-# ----------------------------------------------------------------------------
-with st.sidebar:
-    st.title("🎓 Study AI")
-
-    api_key = st.text_input(
-        "Anthropic API key",
-        type="password",
-        value=os.getenv("ANTHROPIC_API_KEY", ""),
-        help="Get one at console.anthropic.com. Or set the ANTHROPIC_API_KEY environment variable.",
+    return (
+        "\n".join(text_sections),
+        image_parts,
+        notes
     )
-    model = st.text_input("Model", value="claude-sonnet-5-5")
-    max_tokens = st.slider("Max answer length (tokens)", 1000, 16000, 6000, step=500)
 
-    st.divider()
-    uploads = st.file_uploader(
-        "Upload PDFs and pictures",
-        type=["pdf", "png", "jpg", "jpeg", "webp", "gif"],
-        accept_multiple_files=True,
-    )
-    if uploads:
-        st.success(f"{len(uploads)} file(s) ready")
 
-    st.divider()
-    if st.button("🗑️ Clear chat", use_container_width=True):
-        st.session_state.messages = []
-        st.rerun()
-    if st.session_state.messages:
-        st.download_button(
-            "⬇️ Download chat (.md)",
-            data=chat_as_markdown(st.session_state.messages),
-            file_name="study_chat.md",
-            mime="text/markdown",
-            use_container_width=True,
+def ask_model(
+    client,
+    question: str,
+    material_text: str,
+    images: List[Image.Image]
+):
+
+    if not client:
+        raise RuntimeError(
+            "Gemini API key is missing. Add GEMINI_API_KEY to .env."
         )
 
-# ----------------------------------------------------------------------------
-# Main page
-# ----------------------------------------------------------------------------
-st.header("Study AI Assistant")
-st.caption("Upload your PDFs / pictures, get summaries, and ask anything — cyber security and all your study topics.")
+    context = material_text[:MAX_CONTEXT_CHARS]
 
-st.subheader("Quick actions")
-cols = st.columns(len(SUMMARY_MODES))
-for col, (label, prompt_text) in zip(cols, SUMMARY_MODES.items()):
-    if col.button(label, use_container_width=True):
-        if not uploads:
-            st.warning("Upload at least one PDF or picture first.")
-        else:
-            st.session_state.pending = prompt_text
+    if len(material_text) > MAX_CONTEXT_CHARS:
+        context += (
+            "\n[Only the beginning of the extracted material "
+            "was included. Split large PDFs into smaller files.]"
+        )
 
-st.divider()
+    prompt = f"""
+{SYSTEM_INSTRUCTIONS}
 
-# show history
-for m in st.session_state.messages:
-    with st.chat_message(m["role"]):
-        st.markdown(m["content"])
+UPLOADED STUDY MATERIAL:
 
-# get new prompt (typed or from a quick-action button)
-prompt = st.chat_input("Ask anything about your files or any study topic...")
-if st.session_state.pending:
-    prompt = st.session_state.pending
-    st.session_state.pending = None
+{context if context.strip() else "No text extracted."}
 
-if prompt:
-    if not api_key:
-        st.error("Enter your Anthropic API key in the sidebar.")
-        st.stop()
+USER QUESTION:
 
-    st.session_state.messages.append({"role": "user", "content": prompt})
+{question}
+
+Provide a clear, detailed and accurate answer.
+
+When useful, include:
+- Simple explanation
+- Step-by-step breakdown
+- Real-world example
+- Important definitions
+- Exam preparation notes
+- Practice questions
+"""
+
+    contents = [prompt] + images
+
+    response = client.models.generate_content(
+        model=MODEL_NAME,
+        contents=contents,
+        config=types.GenerateContentConfig(
+            temperature=0.3
+        )
+    )
+
+    return response.text or "Empty response from AI."
+
+
+# Sidebar
+with st.sidebar:
+
+    st.header("⚙️ Settings")
+
+    st.write(f"AI Model: {MODEL_NAME}")
+
+    st.caption("Powered by Google Gemini API")
+
+    if st.button("Clear Chat History"):
+        st.session_state.messages = []
+        st.rerun()
+
+    st.divider()
+
+    st.write("Supported files:")
+    st.write("PDF, PNG, JPG, JPEG, WEBP")
+
+    st.write("Maximum file size: 20 MB")
+
+
+# Initialize session state
+if "messages" not in st.session_state:
+    st.session_state.messages = []
+
+if "material_signature" not in st.session_state:
+    st.session_state.material_signature = None
+
+if "material_text" not in st.session_state:
+    st.session_state.material_text = ""
+
+if "material_images" not in st.session_state:
+    st.session_state.material_images = []
+
+if "material_notes" not in st.session_state:
+    st.session_state.material_notes = []
+
+
+# Upload files
+uploaded_files = st.file_uploader(
+    "📂 Upload your study PDFs or pictures",
+    type=["pdf", "png", "jpg", "jpeg", "webp"],
+    accept_multiple_files=True
+)
+
+signature = tuple(
+    (f.name, f.size) for f in (uploaded_files or [])
+)
+
+if signature != st.session_state.material_signature:
+
+    with st.spinner("Reading your uploaded material..."):
+
+        material_text, material_images, notes = prepare_material(
+            uploaded_files or []
+        )
+
+        st.session_state.material_text = material_text
+        st.session_state.material_images = material_images
+        st.session_state.material_notes = notes
+        st.session_state.material_signature = signature
+
+
+if uploaded_files:
+
+    st.success(
+        f"{len(uploaded_files)} file(s) uploaded successfully."
+    )
+
+    with st.expander("View Uploaded Files"):
+
+        for file in uploaded_files:
+            st.write(file.name)
+
+        for note in st.session_state.material_notes:
+            st.warning(note)
+
+else:
+    st.info(
+        "You can also ask general questions without uploading files."
+    )
+
+
+# Quick actions
+col1, col2 = st.columns(2)
+
+with col1:
+
+    if st.button(
+        "📝 Summarize Material",
+        use_container_width=True,
+        disabled=not uploaded_files
+    ):
+
+        st.session_state.pending_question = (
+            "Summarize all uploaded material. Include main topics, "
+            "definitions, important points, examples and revision notes."
+        )
+
+with col2:
+
+    if st.button(
+        "❓ Generate Practice Questions",
+        use_container_width=True,
+        disabled=not uploaded_files
+    ):
+
+        st.session_state.pending_question = (
+            "Create 10 practice questions from the uploaded material. "
+            "Include MCQs, short questions and answers with explanations."
+        )
+
+
+# Display chat history
+for message in st.session_state.messages:
+
+    with st.chat_message(message["role"]):
+        st.markdown(message["content"])
+
+
+# Chat input
+question = st.chat_input(
+    "Ask anything about your studies or uploaded material..."
+)
+
+pending = st.session_state.pop("pending_question", None)
+
+if pending:
+    question = pending
+
+
+if question:
+
+    st.session_state.messages.append({
+        "role": "user",
+        "content": question
+    })
+
     with st.chat_message("user"):
-        st.markdown(prompt)
+        st.markdown(question)
 
     with st.chat_message("assistant"):
-        placeholder = st.empty()
-        answer = ""
+
         try:
-            client = anthropic.Anthropic(api_key=api_key)
-            file_blocks = build_file_blocks(uploads) if uploads else []
-            api_messages = build_api_messages(st.session_state.messages, file_blocks)
 
-            with client.messages.stream(
-                model=model,
-                max_tokens=max_tokens,
-                system=SYSTEM_PROMPT,
-                messages=api_messages,
-            ) as stream:
-                for text in stream.text_stream:
-                    answer += text
-                    placeholder.markdown(answer + "▌")
-            placeholder.markdown(answer)
-            st.session_state.messages.append({"role": "assistant", "content": answer})
+            client = build_client()
 
-        except anthropic.AuthenticationError:
-            st.session_state.messages.pop()
-            st.error("Invalid API key. Check it and try again.")
-        except anthropic.RateLimitError:
-            st.session_state.messages.pop()
-            st.error("Rate limit reached. Wait a moment and try again.")
-        except anthropic.APIError as e:
-            st.session_state.messages.pop()
-            st.error(f"API error: {e}")
-        except Exception as e:  # noqa: BLE001
-            st.session_state.messages.pop()
-            st.error(f"Something went wrong: {e}")
+            with st.spinner("AI is thinking..."):
+
+                answer = ask_model(
+                    client,
+                    question,
+                    st.session_state.material_text,
+                    st.session_state.material_images
+                )
+
+            st.markdown(answer)
+
+            st.session_state.messages.append({
+                "role": "assistant",
+                "content": answer
+            })
+
+        except Exception as exc:
+
+            st.error(
+                f"Could not generate answer: {exc}"
+            )
+
+            st.info(
+                "Check your API key, internet connection "
+                "and Gemini API quota."
+            )
